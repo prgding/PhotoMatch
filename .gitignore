@@ -1,0 +1,21 @@
+# Local build/cache/install backups
+Build/
+.build/
+DerivedData/
+*.app/
+*.zip
+*.xcuserstate
+.DS_Store
+# Generated synthetic fixtures and all private diagnostics
+Tests/fixtures/
+Tests/results/
+Tests/v11-*/
+*.log
+*.ips
+*.diag
+*.spin
+*.shutdownStall
+# Never commit personal test photos or exports
+PersonalPhotos/
+Private/
+Exports/

@@ -1,0 +1,8 @@
+# PhotoMatch project instructions
+
+- This is an original native macOS photo-search app. Keep the UI in Chinese and preserve PhotoKit/file-folder modes, crop-aware matching, top-20 results and original export.
+- Stability is the priority: the default production scan must remain serial and rate-limited, use utility QoS and cached thumbnails first, never invoke Vision/GPU/ANE for matching, and retain automatic pressure/thermal/load protection. Do not silently reintroduce aggressive concurrency or background high-resolution requests.
+- Every implementation update must increment the version as appropriate, validate the code, run synthetic tests where relevant, then build and install the signed app to **`/Applications/寻图.app`** using `./build.sh`. Verify the installed bundle/version. If the environment cannot write to Applications, report that explicitly and produce a verified staged app; never bypass system permissions. Do not launch the app or scan a real photo library as part of automated testing.
+- `./build.sh /absolute/path/to/test.app` is for build testing only. The default build installs the app to Applications. `Tests/run_tests.sh` uses generated data only.
+- This repository is intended to be public. Do not commit user photos, screenshot references, system logs, diagnostic reports, personal paths, credentials or generated build artifacts. Log only aggregate metrics, never asset identifiers/names/paths or pixels. Commit/push only the clean project under the user's authorized GitHub repository.
+- Do not overwrite an unrelated installed app. The install script verifies the bundle ID and signature and retains the previous app before replacement.
