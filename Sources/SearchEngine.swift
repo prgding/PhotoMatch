@@ -76,9 +76,17 @@ struct Candidate: Identifiable {
     var refined = false
     var usedHighResolution = false
     var id: String { item.id }
-    // All image comparison uses the CPU-only local matcher; no Vision/GPU bonus.
+    #if PHOTOMATCH_FAST
+    var visionDistance: Float?
+    var priority: Float {
+        let bonus = visionDistance.map { max(0, 0.65 - max(0, $0) * 0.035) } ?? 0
+        return max(0, match.loss - bonus)
+    }
+    var similarity: Float { 100 * exp(-priority / 28) }
+    #else
     var priority: Float { match.loss }
     var similarity: Float { match.similarity }
+    #endif
 }
 enum SearchPhase: String {
     case preparing, scanning, refining, completed, stopped, failed
@@ -99,7 +107,7 @@ struct SearchSnapshot {
     var resources: ResourceSample? = nil
 }
 
-/// Called exclusively by the serial utility-QoS scan worker.
+/// Updates are serialized by the search engine.
 private final class ScanReporter {
     private var state = SearchSnapshot(phase: .preparing, message: "正在检查系统负载…")
     private var best: [Candidate] = []
@@ -119,9 +127,9 @@ private final class ScanReporter {
         self.limit = limit; self.logger = logger; self.onUpdate = onUpdate
         publish(force: true)
     }
-    func beginScan(total: Int) {
+    func beginScan(total: Int, workers: Int) {
         state.total = total; state.phase = .scanning; state.message = nil
-        logger.log("scan_start total=\(total) maxWorkers=1 thumbnailPx=\(SearchEngine.scanSide)", flush: true)
+        logger.log("scan_start total=\(total) maxWorkers=\(workers) thumbnailPx=\(SearchEngine.scanSide)", flush: true)
         publish(force: true)
     }
     func updatePace(_ pace: PaceDecision, sample: ResourceSample?) {
@@ -155,10 +163,10 @@ private final class ScanReporter {
     private func sortBest() {
         best.sort { $0.priority == $1.priority ? $0.id < $1.id : $0.priority < $1.priority }
     }
-    func beginRefine() -> [Candidate] {
+    func beginRefine(workers: Int) -> [Candidate] {
         state.phase = .refining
         state.detailTotal = best.count
-        logger.log("refine_start count=\(best.count) maxWorkers=1 detailPx=\(SearchEngine.refineSide)", flush: true)
+        logger.log("refine_start count=\(best.count) maxWorkers=\(workers) detailPx=\(SearchEngine.refineSide)", flush: true)
         publish(force: true)
         return best
     }
@@ -185,7 +193,7 @@ private final class ScanReporter {
             let timing = String(format: "meanReadMs=%.1f maxReadMs=%.1f slowReads=%d meanMatchMs=%.2f", avgRead, readMax*1000, slowReads, avgMatch)
             logger.log("progress phase=\(state.phase.rawValue) processed=\(state.processed)/\(state.total) compared=\(state.compared) skippedCloud=\(state.cloudSkipped) skippedOther=\(state.otherSkipped) refined=\(state.detailProcessed)/\(state.detailTotal) pace=\(state.pace.level.rawValue) \(timing) \(state.resources?.logFields ?? "resources=pending")", flush: true)
         }
-        guard force || now - lastPublish >= 0.9 else { return }
+        guard force || now - lastPublish >= (SearchEngine.usesParallelScan ? 0.25 : 0.9) else { return }
         lastPublish = now
         state.revision += 1
         var snapshot = state
@@ -196,8 +204,15 @@ private final class ScanReporter {
 
 enum SearchEngine {
     static let scanSide = 256
+    #if PHOTOMATCH_FAST
+    static let usesParallelScan = true
+    static let refineSide = 768
+    static let shortlistSize = 64
+    #else
+    static let usesParallelScan = false
     static let refineSide = 640
     static let shortlistSize = 48
+    #endif
 
     private static func discover(_ source: SearchSource, token: CancelFlag) -> SearchInventory {
         switch source {
@@ -227,14 +242,22 @@ enum SearchEngine {
         let logger = LocalDiagnostics.shared
         // Only the explicitly named folder-only regression CLI bypasses pacing.
         let bypass = syntheticFolderTest && source.logName == "folder"
-        logger.log("search_begin source=\(source.logName) cloudDownload=\(allowCloud) workers=1 qos=utility scanIntervalMs=120 refineIntervalMs=320 vision=disabled syntheticTest=\(bypass)", flush: true)
+        let workers = usesParallelScan ? min(4, max(1, ProcessInfo.processInfo.activeProcessorCount / 2)) : 1
+        let refineWorkers = min(workers, 3)
+        let profile = usesParallelScan ? "fast" : "lowImpact"
+        logger.log("search_begin source=\(source.logName) cloudDownload=\(allowCloud) workers=\(workers) profile=\(profile) syntheticTest=\(bypass)", flush: true)
         let reporter = ScanReporter(limit: shortlistSize, logger: logger, onUpdate: onUpdate)
-        let pacer = ScanPacer(token: token, logger: logger, syntheticTest: bypass)
+        let reportingLock = NSLock()
+        let pacer = usesParallelScan ? nil : ScanPacer(token: token, logger: logger, syntheticTest: bypass)
         func wait(_ detail: Bool) -> Bool {
-            pacer.waitForSlot(detail: detail) { decision, sample in reporter.updatePace(decision, sample: sample) }
+            if let pacer {
+                return pacer.waitForSlot(detail: detail) { decision, sample in reporter.updatePace(decision, sample: sample) }
+            }
+            while token.isPaused && !token.isCancelled { Thread.sleep(forTimeInterval: 0.05) }
+            return !token.isCancelled
         }
         func stop() {
-            reporter.finish(.stopped, message: pacer.stopReason ?? "已停止搜索，保留当前候选。")
+            reporter.finish(.stopped, message: pacer?.stopReason ?? "已停止搜索，保留当前候选。")
         }
 
         guard wait(false) else { stop(); return }
@@ -243,71 +266,110 @@ enum SearchEngine {
             return
         }
         let items = discover(source, token: token)
-        pacer.completedSlot()
+        pacer?.completedSlot()
         if token.isCancelled { stop(); return }
-        reporter.beginScan(total: items.count)
+        reporter.beginScan(total: items.count, workers: workers)
 
-        // This loop is intentionally serial. Never prefetch, never keep several PhotoKit
-        // decode requests running at the same time, and release each temporary image.
-        for index in 0..<items.count {
-            guard wait(false) else { stop(); return }
+        let quality: PhotoLoadQuality = usesParallelScan ? .detail : .thumbnail
+        process(count: items.count, workers: workers) { index in
+            guard wait(false) else { return false }
             autoreleasepool {
                 let item = items.item(at: index)
                 let readStart = ProcessInfo.processInfo.systemUptime
-                let loaded = item.load(maxSide: scanSide, cloud: allowCloud, token: token, quality: .thumbnail)
-                reporter.recordRead(ProcessInfo.processInfo.systemUptime - readStart)
+                let loaded = item.load(maxSide: scanSide, cloud: allowCloud, token: token, quality: quality)
+                let readElapsed = ProcessInfo.processInfo.systemUptime - readStart
+                reportingLock.withLock { reporter.recordRead(readElapsed) }
                 guard !token.isCancelled else { return }
                 switch loaded {
                 case .failure(let reason):
-                    reporter.add(nil, failure: reason)
+                    reportingLock.withLock { reporter.add(nil, failure: reason) }
                 case .image(let payload):
                     guard let raster = Raster(image: payload.image, maxSide: scanSide),
-                        let preview = raster.image() else { reporter.add(nil, failure: .unreadable); return }
+                        let preview = raster.image() else {
+                        reportingLock.withLock { reporter.add(nil, failure: .unreadable) }
+                        return
+                    }
                     let matchStart = ProcessInfo.processInfo.systemUptime
                     let match = query.scan(raster)
-                    reporter.recordMatch(ProcessInfo.processInfo.systemUptime - matchStart)
-                    guard !token.isCancelled else { return }
-                    if match.valid {
-                        let name: String
-                        if case .file(let url) = item { name = url.lastPathComponent } else { name = "照片" }
-                        reporter.add(Candidate(item: item, thumb: preview, match: match,
-                            pixelWidth: payload.pixelWidth, pixelHeight: payload.pixelHeight, name: name, date: item.date))
-                    } else { reporter.add(nil, failure: .unreadable) }
+                    let matchElapsed = ProcessInfo.processInfo.systemUptime - matchStart
+                    let candidate: Candidate?
+                    if match.valid && !token.isCancelled {
+                        candidate = Candidate(item: item, thumb: preview, match: match,
+                            pixelWidth: payload.pixelWidth, pixelHeight: payload.pixelHeight,
+                            name: item.isPhoto ? "照片" : item.filename, date: item.date)
+                    } else { candidate = nil }
+                    reportingLock.withLock {
+                        reporter.recordMatch(matchElapsed)
+                        if !token.isCancelled { reporter.add(candidate, failure: .unreadable) }
+                    }
                 }
             }
-            pacer.completedSlot()
+            pacer?.completedSlot()
+            return !token.isCancelled
         }
         guard !token.isCancelled else { stop(); return }
 
-        let shortlist = reporter.beginRefine()
-        for item in shortlist {
-            guard wait(true) else { stop(); return }
+        let shortlist = reporter.beginRefine(workers: refineWorkers)
+        #if PHOTOMATCH_FAST
+        let vision = shortlist.isEmpty ? nil : VisionComparison(image: reference)
+        #endif
+        process(count: shortlist.count, workers: refineWorkers) { index in
+            guard wait(true) else { return false }
             autoreleasepool {
-                var candidate = item
+                var candidate = shortlist[index]
                 var preciseImage = candidate.thumb
                 let readStart = ProcessInfo.processInfo.systemUptime
                 if case .image(let payload) = candidate.item.load(maxSide: refineSide, cloud: allowCloud, token: token, quality: .detail) {
                     preciseImage = payload.image
                     candidate.usedHighResolution = max(preciseImage.width, preciseImage.height) > scanSide
                 }
-                reporter.recordRead(ProcessInfo.processInfo.systemUptime - readStart)
+                let readElapsed = ProcessInfo.processInfo.systemUptime - readStart
+                reportingLock.withLock { reporter.recordRead(readElapsed) }
                 guard !token.isCancelled else { return }
                 if let raster = Raster(image: preciseImage, maxSide: refineSide) {
                     let matchStart = ProcessInfo.processInfo.systemUptime
                     let match = query.refine(raster, previous: candidate.match)
-                    reporter.recordMatch(ProcessInfo.processInfo.systemUptime - matchStart)
+                    let matchElapsed = ProcessInfo.processInfo.systemUptime - matchStart
+                    reportingLock.withLock { reporter.recordMatch(matchElapsed) }
                     if match.valid {
                         candidate.match = match
                         candidate.refined = true
+                        #if PHOTOMATCH_FAST
+                        if let vision, match.loss < 34, !token.isCancelled {
+                            candidate.visionDistance = vision.distance(image: preciseImage, rect: match.rect)
+                        }
+                        #endif
                     }
                 }
                 candidate.name = candidate.item.filename
                 guard !token.isCancelled else { return }
-                reporter.refine(candidate)
+                reportingLock.withLock { reporter.refine(candidate) }
             }
-            pacer.completedSlot()
+            pacer?.completedSlot()
+            return !token.isCancelled
         }
         if token.isCancelled { stop() }
         else { reporter.finish(.completed) }
+    }
+
+    private static func process(count: Int, workers: Int, operation: (Int) -> Bool) {
+        guard count > 0 else { return }
+        if workers == 1 {
+            for index in 0..<count {
+                if !operation(index) { return }
+            }
+            return
+        }
+        let lock = NSLock()
+        var next = 0
+        DispatchQueue.concurrentPerform(iterations: min(workers, count)) { _ in
+            while let index = lock.withLock({ () -> Int? in
+                guard next < count else { return nil }
+                defer { next += 1 }
+                return next
+            }) {
+                if !operation(index) { return }
+            }
+        }
     }
 }

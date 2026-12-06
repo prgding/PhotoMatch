@@ -205,7 +205,7 @@ enum SourceMode: String, CaseIterable, Identifiable {
     }
     private func launch(query: CGImage, source: SearchSource, flag: CancelFlag) {
         let cloud = allowCloud
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: SearchEngine.usesParallelScan ? .userInitiated : .utility).async {
             SearchEngine.run(reference: query, source: source, allowCloud: cloud, token: flag) { update in
                 DispatchQueue.main.async {
                     guard self.token === flag, update.revision >= self.snapshot.revision else { return }

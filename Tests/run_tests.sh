@@ -2,7 +2,7 @@
 # Only generated images are used. Requires Python 3 + Pillow + NumPy to generate fixtures.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-APP="${1:-/Applications/寻图.app}"
+APP="${1:-/Applications/PhotoMatch.app}"
 BIN="$APP/Contents/MacOS/PhotoMatch"
 [[ -x "$BIN" ]] || { echo "Build/install the app first: ./build.sh" >&2; exit 2; }
 FIXTURES="$PWD/Build/TestFixtures"

@@ -4,7 +4,7 @@ import CoreGraphics
 import SwiftUI
 
 // Folder-only commands for regression tests and optional advanced use. These entrypoints
-// never request Photos access. The normal GUI always uses the conservative pacing policy.
+// never request Photos access. The default build uses the conservative pacing policy.
 let args = CommandLine.arguments
 if args.count == 4 && (args[1] == "--match-folder" || args[1] == "--match-folder-test") {
     let referenceURL = URL(fileURLWithPath: args[2])

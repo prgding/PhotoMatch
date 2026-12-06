@@ -65,12 +65,12 @@ struct MainView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color(nsColor: .windowBackgroundColor))
         }
-        .navigationTitle("寻图 · 本地照片搜索")
+        .navigationTitle("PhotoMatch")
         .sheet(item: $model.selected) { result in
             CandidateDetail(candidate: result, reference: model.queryImage, model: model)
                 .tint(accent)
         }
-        .alert("寻图", isPresented: Binding(get: { model.alertMessage != nil }, set: { if !$0 { model.alertMessage = nil } })) {
+        .alert("PhotoMatch", isPresented: Binding(get: { model.alertMessage != nil }, set: { if !$0 { model.alertMessage = nil } })) {
             Button("好", role: .cancel) { model.alertMessage = nil }
         } message: { Text(model.alertMessage ?? "") }
     }
@@ -91,8 +91,9 @@ struct Sidebar: View {
                             Image(systemName: "photo.on.rectangle.angled").font(.system(size: 22, weight: .semibold)).foregroundStyle(.white)
                         }
                         VStack(alignment: .leading, spacing: 3) {
-                            Text("寻图").font(.system(size: 23, weight: .bold))
-                            Text("v1.1 · 低负载版").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                            Text("PhotoMatch").font(.system(size: 23, weight: .bold))
+                            Text(SearchEngine.usesParallelScan ? "快速版" : "低负载版")
+                                .font(.system(size: 11.5)).foregroundStyle(.secondary)
                         }
                         Spacer()
                     }
@@ -189,9 +190,12 @@ struct Sidebar: View {
                     }
                     Divider()
                     VStack(alignment: .leading, spacing: 7) {
-                        Label("低负载保护已启用", systemImage: "leaf.fill")
+                        Label(SearchEngine.usesParallelScan ? "并行扫描已启用" : "低负载保护已启用",
+                              systemImage: SearchEngine.usesParallelScan ? "bolt.fill" : "leaf.fill")
                             .font(.system(size: 13, weight: .semibold)).foregroundStyle(.green)
-                        Text("单路读取，限速扫描。系统繁忙时自动降速或暂停；关闭窗口会停止任务并退出应用。")
+                        Text(SearchEngine.usesParallelScan
+                             ? "关闭窗口会停止搜索并退出应用。"
+                             : "单路读取，限速扫描。系统繁忙时自动降速或暂停；关闭窗口会停止任务并退出应用。")
                             .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         Button { model.openLogs() } label: {
                             Label("打开运行日志", systemImage: "doc.text.magnifyingglass")
@@ -230,7 +234,7 @@ struct Sidebar: View {
                         Label("开始以图搜图", systemImage: "magnifyingglass").frame(maxWidth: .infinity)
                     }.buttonStyle(.borderedProminent).controlSize(.large).disabled(!model.canSearch)
                 }
-                Text("低负载 · 匹配前 20 张 · 支持原图导出").font(.caption2).foregroundStyle(.secondary)
+                Text("显示前 20 张匹配照片 · 支持原图导出").font(.caption2).foregroundStyle(.secondary)
             }.padding(17)
         }
     }
@@ -366,7 +370,8 @@ struct ResultsView: View {
 
     private var statusBadge: String {
         if model.stopping { return "停止中" }
-        if model.isBusy && snapshot.pace.level == .paused { return snapshot.pace.reason == "manual" ? "已暂停" : "自动暂停" }
+        if model.isBusy && model.manuallyPaused { return "已暂停" }
+        if model.isBusy && snapshot.pace.level == .paused { return "自动暂停" }
         if model.isBusy && snapshot.pace.level == .slow { return "已降速" }
         switch snapshot.phase {
         case .preparing: return "准备中"
@@ -390,7 +395,7 @@ struct ResultsView: View {
         VStack(alignment: .leading, spacing: 7) {
             if model.isBusy {
                 if snapshot.phase == .preparing {
-                    if snapshot.pace.level != .paused { ProgressView().progressViewStyle(.linear) }
+                    if !model.manuallyPaused && snapshot.pace.level != .paused { ProgressView().progressViewStyle(.linear) }
                 } else {
                     let detail = snapshot.phase == .refining
                     let done = detail ? snapshot.detailProcessed : snapshot.processed
@@ -462,7 +467,7 @@ struct ResultsView: View {
         return "photo.stack"
     }
     private var emptyTitle: String {
-        if model.isBusy && snapshot.pace.level == .paused { return "搜索已暂停" }
+        if model.isBusy && (model.manuallyPaused || snapshot.pace.level == .paused) { return "搜索已暂停" }
         if model.isBusy { return "正在寻找相似照片" }
         if snapshot.phase == .failed { return "暂时无法搜索" }
         if model.hasSearched { return "尚未找到可比较的照片" }
@@ -561,21 +566,46 @@ struct CandidateDetail: View {
     @State private var exportMessage: String?
     @State private var exportedURL: URL?
     @State private var detailToken = CancelFlag()
+    @State private var revealing = false
+    @State private var revealError: String?
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 17) {
+        VStack(spacing: 0) {
             HStack {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("候选照片详情").font(.title2.bold())
-                    Text("查看原图预览、匹配区域及导出未修改的原始文件。").font(.caption).foregroundStyle(.secondary)
-                }
+                Text("候选照片详情").font(.title2.bold())
                 Spacer()
                 Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
             }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 16)
             Divider()
+            ScrollView {
+                detailContent
+                    .padding(24)
+            }
+            Divider()
+            actions
+                .padding(.horizontal, 24)
+                .padding(.vertical, 16)
+        }
+        .frame(width: 760)
+        .frame(minHeight: 340, idealHeight: 560, maxHeight: 600)
+        .onDisappear { detailToken.cancel() }
+        .alert("无法在照片 App 中定位", isPresented: Binding(get: { revealError != nil }, set: { if !$0 { revealError = nil } })) {
+            Button("好", role: .cancel) { revealError = nil }
+        } message: { Text(revealError ?? "") }
+        .alert("原图导出", isPresented: Binding(get: { exportMessage != nil }, set: { if !$0 { exportMessage = nil } })) {
+            if let url = exportedURL { Button("在 Finder 显示") { NSWorkspace.shared.activateFileViewerSelecting([url]); exportMessage = nil } }
+            Button("好", role: .cancel) { exportMessage = nil }
+        } message: { Text(exportMessage ?? "") }
+    }
+
+    private var detailContent: some View {
+        VStack(alignment: .leading, spacing: 17) {
             HStack(alignment: .top, spacing: 16) {
                 VStack(alignment: .leading, spacing: 10) {
                     MatchingPreview(image: highResolution ?? candidate.thumb, rect: candidate.match.rect, overlay: showBox)
-                        .frame(height: 355)
+                        .frame(height: 320)
                     HStack {
                         Toggle("显示匹配区域", isOn: $showBox).toggleStyle(.checkbox)
                         Spacer()
@@ -599,7 +629,6 @@ struct CandidateDetail: View {
                             .resizable().aspectRatio(contentMode: .fit).frame(maxWidth: .infinity, maxHeight: 145)
                             .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
                     }
-                    Spacer(minLength: 0)
                     Text("相似指数 \(candidate.similarity.formatted(.number.precision(.fractionLength(1)))) / 100")
                         .font(.headline).foregroundStyle(accent)
                 }.frame(width: 190)
@@ -620,45 +649,48 @@ struct CandidateDetail: View {
             } else if let previewMessage {
                 Text(previewMessage).font(.caption).foregroundStyle(.secondary)
             }
-            Divider()
-            HStack {
-                if case .file(let url) = candidate.item {
-                    Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-                } else {
-                    Button("打开照片 App") {
-                        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Photos") {
-                            NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, _ in }
-                        }
-                    }.help("打开照片 App，可按文件名或日期查找。").disabled(model.isBusy || model.isAuxiliaryBusy)
-                }
-                Spacer()
-                if exporting { ProgressView().controlSize(.small) }
-                Button {
-                    guard model.beginAuxiliary("export") else { return }
-                    exportedURL = nil
-                    exporting = true
-                    let started = OriginalExporter.chooseDestination(for: candidate, allowCloud: allowCloud) { result in
-                        exporting = false
-                        if case .success = result { model.endAuxiliary("export", success: true) }
-                        else { model.endAuxiliary("export", success: false) }
-                        switch result {
-                        case .success(let url): exportedURL = url; exportMessage = "已导出原始文件：\(url.lastPathComponent)"
-                        case .failure(let error): exportMessage = "导出未完成：\(error.localizedDescription)\(allowCloud ? "" : "\n如果照片仅存于 iCloud，请在搜索界面允许 iCloud 下载后重试。")"
-                        }
-                    }
-                    if !started { exporting = false; model.endAuxiliary("export", success: false) }
-                } label: {
-                    Label(exporting ? "正在导出…" : "导出原图…", systemImage: "square.and.arrow.down")
-                }.buttonStyle(.borderedProminent).controlSize(.large).disabled(exporting || model.isBusy || model.isAuxiliaryBusy)
-            }
         }
-        .padding(24)
-        .frame(width: 800, height: 690)
-        .onDisappear { detailToken.cancel() }
-        .alert("原图导出", isPresented: Binding(get: { exportMessage != nil }, set: { if !$0 { exportMessage = nil } })) {
-            if let url = exportedURL { Button("在 Finder 显示") { NSWorkspace.shared.activateFileViewerSelecting([url]); exportMessage = nil } }
-            Button("好", role: .cancel) { exportMessage = nil }
-        } message: { Text(exportMessage ?? "") }
+    }
+
+    private var actions: some View {
+        HStack {
+            switch candidate.item {
+            case .file(let url):
+                Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+            case .photo(let asset):
+                Button(revealing ? "正在定位…" : "在照片 App 中定位") {
+                    revealing = true
+                    let identifier = asset.localIdentifier
+                    Task { @MainActor in
+                        defer { revealing = false }
+                        do { try await PhotosLocator.reveal(identifier) }
+                        catch { revealError = error.localizedDescription }
+                    }
+                }
+                .disabled(revealing)
+            }
+            Spacer()
+            if exporting { ProgressView().controlSize(.small) }
+            Button {
+                guard model.beginAuxiliary("export") else { return }
+                exportedURL = nil
+                exporting = true
+                let started = OriginalExporter.chooseDestination(for: candidate, allowCloud: allowCloud) { result in
+                    exporting = false
+                    if case .success = result { model.endAuxiliary("export", success: true) }
+                    else { model.endAuxiliary("export", success: false) }
+                    switch result {
+                    case .success(let url): exportedURL = url; exportMessage = "已导出原始文件：\(url.lastPathComponent)"
+                    case .failure(let error): exportMessage = "导出未完成：\(error.localizedDescription)\(allowCloud ? "" : "\n如果照片仅存于 iCloud，请在搜索界面允许 iCloud 下载后重试。")"
+                    }
+                }
+                if !started { exporting = false; model.endAuxiliary("export", success: false) }
+            } label: {
+                Label(exporting ? "正在导出…" : "导出原图…", systemImage: "square.and.arrow.down")
+            }
+            .buttonStyle(.borderedProminent).controlSize(.large)
+            .disabled(exporting || model.isBusy || model.isAuxiliaryBusy)
+        }
     }
     private func requestPreview() {
         guard model.beginAuxiliary("preview") else { return }

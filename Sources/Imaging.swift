@@ -4,6 +4,9 @@ import Foundation
 import ImageIO
 import Photos
 import UniformTypeIdentifiers
+#if PHOTOMATCH_FAST
+import Vision
+#endif
 
 struct Raster {
     let width: Int
@@ -111,6 +114,38 @@ extension LMMatch {
     var valid: Bool { loss.isFinite && loss < 1_000_000 && similarity.isFinite }
 }
 
+#if PHOTOMATCH_FAST
+// The 1.0 comparison is only a ranking adjustment for promising matches.
+final class VisionComparison {
+    private let reference: VNFeaturePrintObservation?
+    private let lock = NSLock()
+
+    init(image: CGImage) { reference = Self.feature(image) }
+
+    private static func feature(_ image: CGImage) -> VNFeaturePrintObservation? {
+        let request = VNGenerateImageFeaturePrintRequest()
+        request.revision = VNGenerateImageFeaturePrintRequestRevision1
+        request.imageCropAndScaleOption = .scaleFit
+        do {
+            try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+            return request.results?.first
+        } catch { return nil }
+    }
+
+    func distance(image: CGImage, rect: CGRect) -> Float? {
+        guard let reference, let region = ImageFiles.crop(image, normalized: rect),
+              let other = Self.feature(region) else { return nil }
+        return lock.withLock {
+            var distance: Float = 0
+            do {
+                try reference.computeDistance(&distance, to: other)
+                return distance.isFinite ? distance : nil
+            } catch { return nil }
+        }
+    }
+}
+#endif
+
 final class CancelFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var flag = false
@@ -174,7 +209,12 @@ enum PhotosAccess {
         let id = manager.requestImage(for: asset, targetSize: target, contentMode: .aspectFit, options: opts) { image, info in
             response.receive(image, info: info)
         }
-        let deadline = ProcessInfo.processInfo.systemUptime + (allowCloud ? 20.0 : (quality == .thumbnail ? 4.0 : 6.0))
+        #if PHOTOMATCH_FAST
+        let timeout = allowCloud ? 25.0 : 7.0
+        #else
+        let timeout = allowCloud ? 20.0 : (quality == .thumbnail ? 4.0 : 6.0)
+        #endif
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
         var timedOut = false
         while response.semaphore.wait(timeout: .now() + 0.15) == .timedOut {
             if token.isCancelled { manager.cancelImageRequest(id); _ = response.finish(); return .failure(.cancelled) }
