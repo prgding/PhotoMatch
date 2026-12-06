@@ -47,13 +47,13 @@ v1.1 不直接调用 Vision，不进行 GPU/ANE 特征比对。匹配算法使�
 
 ## 构建与安装
 
-需要安装 Xcode 或可用的 macOS SDK/Swift 工具链。
+需要 Xcode（本次构建使用 27.2）、Python 3，以及钥匙串中团队 `89TZ36T2GT` 的有效 Apple Development 签名身份。
 
 ```bash
 ./build.sh
 ```
 
-默认编译、ad-hoc 签名、校验并安装到 **`/Applications/寻图.app`**，不会自动启动应用。如果已运行旧版，请先退出。构建失败不会覆盖现有版本；安装时检查包 ID，备份旧版本。
+默认编译、签名、校验并安装到 **`/Applications/寻图.app`**。签名规则固定应用标识、证书类型和开发团队，可以在同团队证书续期后沿用。如果已运行旧版，请先退出。安装时校验新旧应用的签名身份，校验成功后清理本次临时备份。
 
 测试构建到其他可写路径：
 
@@ -67,7 +67,7 @@ v1.1 不直接调用 Vision，不进行 GPU/ANE 特征比对。匹配算法使�
 ./scripts/install-app.sh /path/to/寻图.app
 ```
 
-此应用使用本地开发签名，不包含 Apple Developer ID 商业签名或公证；如系统提示验证问题，优先使用本机编译版本，仅通过系统允许的单应用确认方式处理，不关闭系统安全防护。
+这里的 Apple Development 签名供团队本机开发使用。分发给团队外用户时需采用适用的 Developer ID 签名与公证流程。
 
 ## 测试
 
@@ -91,4 +91,4 @@ v1.1 已验证：15 项保护与控制检查、5 类图像变换（每轮 59 张
 - `Sources/Diagnostics.swift`：日志、资源监控、限速与保护。
 - `Sources/SearchModel.swift` / `Sources/Views.swift`：搜索状态、SwiftUI 界面及导出。
 - `Tests/`：仅生成合成数据的回归测试。
-- `build.sh`、`scripts/install-app.sh`：构建、验证、安装。
+- `build.sh`、`scripts/signing.py`、`scripts/install-app.sh`：构建、签名、验证、安装。
